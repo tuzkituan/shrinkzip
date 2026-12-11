@@ -399,8 +399,17 @@ impl Ui {
 
     fn pick_zip(self: &Rc<Self>) {
         let filter = gtk::FileFilter::new();
-        filter.set_name(Some("Zip files"));
+        filter.set_name(Some("Zip files and parts"));
         filter.add_suffix("zip");
+        // Any part of a split zip: name.zip.001, name.z01.
+        for pat in [
+            "*.zip.[0-9][0-9][0-9]",
+            "*.ZIP.[0-9][0-9][0-9]",
+            "*.z[0-9][0-9]",
+            "*.Z[0-9][0-9]",
+        ] {
+            filter.add_pattern(pat);
+        }
         filter.add_mime_type("application/zip");
         let filters = gio::ListStore::new::<gtk::FileFilter>();
         filters.append(&filter);
@@ -460,8 +469,12 @@ impl Ui {
     }
 
     fn show_plan(&self, plan: Plan) {
+        let parts = match plan.parts.len() {
+            1 => String::new(),
+            n => format!(" · {n} parts"),
+        };
         self.zip_row
-            .set_subtitle(&format!("{} · {}", path_text(&plan.zip), size(plan.zip_len)));
+            .set_subtitle(&format!("{}{parts} · {}", path_text(&plan.zip), size(plan.zip_len)));
         self.out_row.set_subtitle(&path_text(&plan.out));
         self.out_btn.set_visible(!plan.resuming);
         self.unpacked

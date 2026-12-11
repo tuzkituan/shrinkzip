@@ -1,7 +1,7 @@
 //! The run: unpack entries last to first, cutting the zip back after each one.
 
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, File, Permissions};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use zip::read::ZipReadOptions;
 
 use crate::MARGIN;
-use crate::archive::{self, Saved};
+use crate::archive::{self, Opened, Saved};
 use crate::plan::{Entry, Kind, Plan, size, space};
 
 const CHUNK: usize = 1 << 20;
@@ -51,19 +51,19 @@ pub fn extract(
     if let Some(p) = plan.problems.first() {
         bail!("can't start: {p}");
     }
-    let opened = archive::open(&plan.zip)?;
-    let mut archive = opened.archive;
+    let mut opened = archive::open(&plan.zip)?;
     let opts = || ZipReadOptions::new().password(password);
     let read_err = |e: &Entry| format!("can't read {} from the zip (wrong password?)", e.path.display());
     fs::create_dir_all(&plan.out).with_context(|| format!("can't create {}", plan.out.display()))?;
-    let links = match opened.saved {
+    let links = match opened.saved.take() {
         Some(saved) => saved.links,
         None => {
             // Symlink targets live in the zip; read them all before the first cut.
             let mut links = Vec::new();
             for e in plan.entries.iter().filter(|e| e.kind == Kind::Link) {
                 let mut target = Vec::new();
-                archive
+                opened
+                    .archive
                     .by_index_with_options(e.index, opts())
                     .and_then(|mut f| Ok(f.read_to_end(&mut target)?))
                     .with_context(|| read_err(e))?;
@@ -73,10 +73,11 @@ pub fn extract(
                 out: plan.out.clone(),
                 links,
             };
-            archive::write_sidecar(&plan.zip, &saved, opened.tail_start)?;
+            archive::write_sidecar(&opened, &saved)?;
             saved.links
         }
     };
+    let Opened { mut archive, parts, .. } = opened;
     for e in &plan.entries {
         let dir = match e.kind {
             Kind::Dir => Some(e.path.as_path()),
@@ -87,7 +88,6 @@ pub fn extract(
         }
     }
 
-    let zip = OpenOptions::new().write(true).open(&plan.zip)?;
     let mut p = Progress {
         files: plan.files,
         bytes: plan.total,
@@ -171,7 +171,7 @@ pub fn extract(
             p.done_files += 1;
         }
         // The file is safely on disk: give its space back.
-        zip.set_len(e.header_start)?;
+        parts.cut(e.header_start)?;
         p.zip_len = e.header_start;
         progress(&p);
     }
@@ -182,9 +182,8 @@ pub fn extract(
             std::os::unix::fs::symlink(target, &at).with_context(|| format!("can't create link {}", at.display()))?;
         }
     }
-    zip.set_len(0)?;
-    drop(zip);
-    fs::remove_file(&plan.zip)?;
+    drop(archive);
+    parts.cut(0)?;
     fs::remove_file(archive::sidecar_path(&plan.zip))?;
     archive::sync_dir(&plan.zip)?;
     p.zip_len = 0;

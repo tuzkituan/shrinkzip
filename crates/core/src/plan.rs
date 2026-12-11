@@ -34,7 +34,10 @@ pub struct Entry {
 
 #[derive(Debug, Clone)]
 pub struct Plan {
+    /// The name the zip goes by: `name.zip`, also when it is split.
     pub zip: PathBuf,
+    /// Its files: just the zip, or every part of a split one.
+    pub parts: Vec<PathBuf>,
     pub out: PathBuf,
     /// The zip's size now.
     pub zip_len: u64,
@@ -96,8 +99,15 @@ pub fn default_out(zip: &Path) -> PathBuf {
 
 /// Reads the zip's index and checks it. `out` is ignored when resuming (the sidecar has it).
 pub fn inspect(zip: &Path, out: Option<&Path>) -> Result<Plan> {
-    let Opened { mut archive, saved, .. } = archive::open(zip)?;
-    let zip_len = fs::metadata(zip)?.len();
+    let Opened {
+        mut archive,
+        saved,
+        zip: name,
+        parts,
+        ..
+    } = archive::open(zip)?;
+    let zip = name.as_path();
+    let zip_len = parts.current_len();
     let resuming = saved.is_some();
     let out = match &saved {
         Some(s) => s.out.clone(),
@@ -159,7 +169,12 @@ pub fn inspect(zip: &Path, out: Option<&Path>) -> Result<Plan> {
     if ends.windows(2).any(|w| w[0].1 > w[1].0) {
         problems.push("entries overlap inside the zip, so it can't be cut piece by piece".into());
     }
-    if OpenOptions::new().write(true).open(zip).is_err() {
+    if parts
+        .paths
+        .iter()
+        .filter(|p| p.exists())
+        .any(|p| OpenOptions::new().write(true).open(p).is_err())
+    {
         problems.push("the zip is read-only, so it can't be shrunk".into());
     }
     if !resuming && fs::read_dir(&out).is_ok_and(|mut d| d.next().is_some()) {
@@ -168,6 +183,7 @@ pub fn inspect(zip: &Path, out: Option<&Path>) -> Result<Plan> {
 
     let mut plan = Plan {
         zip: zip.to_path_buf(),
+        parts: parts.paths.clone(),
         out,
         zip_len,
         entries,
@@ -193,7 +209,8 @@ pub fn inspect(zip: &Path, out: Option<&Path>) -> Result<Plan> {
     }
     let (free, dev) = space(&plan.out)?;
     plan.free = free;
-    plan.same_fs = fs::metadata(zip)?.dev() == dev;
+    let first = parts.paths.iter().find(|p| p.exists()).unwrap_or(&parts.paths[0]);
+    plan.same_fs = fs::metadata(first).is_ok_and(|m| m.dev() == dev);
     let room = free + if plan.same_fs { zip_len } else { 0 };
     if free < plan.largest + MARGIN {
         plan.problems.push(format!(

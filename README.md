@@ -14,6 +14,7 @@ Files in a zip sit one after another, with an index at the end. Shrinkzip saves 
 - **The zip is used up.** There is no going back to the original zip; keep a copy elsewhere if you need one.
 - **Checks before starting:** enough room for the biggest file and for everything once the zip is gone, an empty output folder, no names that escape the folder, no duplicate or overlapping entries.
 - Symlinks are created last, so no file is ever written through one. Permissions and modification times are kept.
+- **Split zips:** `name.zip.001`, `.002`, … (7-Zip, `split`) and `name.z01`, `.z02`, …, `name.zip` (Info-ZIP, WinZip). Open any part; each part is deleted as soon as everything in it is out.
 - **Password-protected zips** (ZipCrypto and AES): the password is checked before anything is cut, and never saved; resuming asks again.
 - Stored, Deflate, Deflate64, bzip2, LZMA and Zstandard entries; zip64 for big archives.
 

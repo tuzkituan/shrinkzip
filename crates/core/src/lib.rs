@@ -3,7 +3,9 @@
 
 pub mod archive;
 pub mod extract;
+pub mod parts;
 pub mod plan;
+mod spanned;
 
 pub use extract::{Outcome, Progress, extract};
 pub use plan::{Plan, inspect};
