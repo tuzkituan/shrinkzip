@@ -104,7 +104,7 @@ fn extracts_everything_and_consumes_the_zip() {
 
     let mut peak = 0;
     let out = plan.out.clone();
-    let r = extract(&plan, &AtomicBool::new(false), |p| {
+    let r = extract(&plan, None, &AtomicBool::new(false), |p| {
         // What the zip and the output take together, at every step.
         peak = peak.max(p.zip_len + used(&out));
     })
@@ -125,7 +125,7 @@ fn resumes_after_cancel() {
 
     let plan = inspect(&zip, Some(&tmp.path().join("out"))).unwrap();
     let cancel = AtomicBool::new(false);
-    let r = extract(&plan, &cancel, |p| {
+    let r = extract(&plan, None, &cancel, |p| {
         // Stop part-way: two files out, and inside the third.
         if p.done_files >= 2 && p.done_bytes > 0 {
             cancel.store(true, Ordering::Relaxed);
@@ -143,7 +143,7 @@ fn resumes_after_cancel() {
     assert!(plan.problems.is_empty(), "{:?}", plan.problems);
     assert_eq!(plan.out, tmp.path().join("out"));
     assert!(plan.remaining < plan.total);
-    let r = extract(&plan, &AtomicBool::new(false), |_| {}).unwrap();
+    let r = extract(&plan, None, &AtomicBool::new(false), |_| {}).unwrap();
     assert_eq!(r, Outcome::Done);
     assert!(!zip.exists());
     check_tree(&tmp.path().join("out"), &entries);
@@ -165,7 +165,7 @@ fn refuses_names_outside_the_folder() {
         "{:?}",
         plan.problems
     );
-    assert!(extract(&plan, &AtomicBool::new(false), |_| {}).is_err());
+    assert!(extract(&plan, None, &AtomicBool::new(false), |_| {}).is_err());
     assert!(fs::metadata(&path).unwrap().len() > 0);
     assert!(!archive::sidecar_path(&path).exists());
 }
@@ -199,7 +199,7 @@ fn refuses_a_damaged_entry_without_losing_others() {
     fs::write(&zip, &bytes).unwrap();
 
     let plan = inspect(&zip, None).unwrap();
-    let err = extract(&plan, &AtomicBool::new(false), |_| {}).unwrap_err();
+    let err = extract(&plan, None, &AtomicBool::new(false), |_| {}).unwrap_err();
     assert!(format!("{err:#}").contains("zeros.bin"), "{err:#}");
     // Nothing past the damaged file was cut, so the rest can still be read.
     let plan = inspect(&zip, None).unwrap();

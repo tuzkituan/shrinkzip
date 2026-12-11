@@ -12,8 +12,9 @@ Files in a zip sit one after another, with an index at the end. Shrinkzip saves 
 
 - **Stop and resume:** stopping, a crash or a power cut is safe. Open the same zip again and it carries on into the same folder.
 - **The zip is used up.** There is no going back to the original zip; keep a copy elsewhere if you need one.
-- **Checks before starting:** enough room for the biggest file and for everything once the zip is gone, an empty output folder, no names that escape the folder, no duplicate or overlapping entries, no password-protected files (not supported yet).
+- **Checks before starting:** enough room for the biggest file and for everything once the zip is gone, an empty output folder, no names that escape the folder, no duplicate or overlapping entries.
 - Symlinks are created last, so no file is ever written through one. Permissions and modification times are kept.
+- **Password-protected zips** (ZipCrypto and AES): the password is checked before anything is cut, and never saved; resuming asks again.
 - Stored, Deflate, Deflate64, bzip2, LZMA and Zstandard entries; zip64 for big archives.
 
 ## Install

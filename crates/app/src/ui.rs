@@ -78,6 +78,8 @@ struct Ui {
     largest: gtk::Label,
     free: gtk::Label,
     checks: adw::PreferencesGroup,
+    password_group: adw::PreferencesGroup,
+    password: adw::PasswordEntryRow,
     check_rows: RefCell<Vec<adw::ActionRow>>,
     start_btn: gtk::Button,
 
@@ -180,6 +182,13 @@ impl Ui {
         size_group.add(&free_row);
 
         let checks = adw::PreferencesGroup::builder().title("Checks").build();
+        let password = adw::PasswordEntryRow::builder().title("Password").build();
+        let password_group = adw::PreferencesGroup::builder()
+            .title("Password")
+            .description("Some files are password-protected. The password isn't saved; resuming asks again.")
+            .visible(false)
+            .build();
+        password_group.add(&password);
 
         let start_btn = gtk::Button::builder()
             .label("Extract")
@@ -207,6 +216,7 @@ impl Ui {
         let page = adw::PreferencesPage::new();
         page.add(&where_group);
         page.add(&size_group);
+        page.add(&password_group);
         page.add(&checks);
         let start_group = adw::PreferencesGroup::new();
         start_group.add(&start_box);
@@ -322,6 +332,8 @@ impl Ui {
             largest,
             free,
             checks,
+            password_group,
+            password,
             check_rows: RefCell::default(),
             start_btn,
             run_title,
@@ -348,6 +360,17 @@ impl Ui {
         ui.out_btn.connect_clicked(move |_| u.pick_out());
         let u = ui.clone();
         ui.start_btn.connect_clicked(move |_| u.confirm());
+        let u = ui.clone();
+        ui.password.connect_changed(move |row| {
+            row.remove_css_class("error");
+            u.update_start();
+        });
+        let u = ui.clone();
+        ui.password.connect_entry_activated(move |_| {
+            if u.start_btn.is_sensitive() {
+                u.confirm();
+            }
+        });
         let u = ui.clone();
         ui.cancel_btn.connect_clicked(move |b| {
             u.cancel.store(true, Ordering::Relaxed);
@@ -485,15 +508,56 @@ impl Ui {
 
         self.start_btn
             .set_label(if plan.resuming { "Resume" } else { "Extract" });
-        self.start_btn.set_sensitive(plan.problems.is_empty());
+        self.password_group.set_visible(plan.encrypted > 0);
+        self.password.set_text("");
+        self.password.remove_css_class("error");
         *self.plan.borrow_mut() = Some(plan);
+        self.update_start();
         self.stack.set_visible_child_name("plan");
     }
 
+    /// Extract is available when the checks pass and, if needed, a password is typed.
+    fn update_start(&self) {
+        let ok = self
+            .plan
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| p.problems.is_empty() && (p.encrypted == 0 || !self.password.text().is_empty()));
+        self.start_btn.set_sensitive(ok);
+    }
+
+    /// Checks the password (if any) off the main thread, then asks before using up the zip.
     fn confirm(self: &Rc<Self>) {
         let Some(plan) = self.plan.borrow().clone() else { return };
+        if plan.encrypted == 0 {
+            self.ask(plan, None);
+            return;
+        }
+        let pw = self.password.text().to_string();
+        self.start_btn.set_sensitive(false);
+        let u = self.clone();
+        let p = plan.clone();
+        let pw2 = pw.clone();
+        background(
+            move || shrinkzip_core::plan::check_password(&p, pw2.as_bytes()).map_err(|e| format!("{e:#}")),
+            move |r| {
+                u.update_start();
+                match r {
+                    Ok(true) => u.ask(plan, Some(pw)),
+                    Ok(false) => {
+                        u.password.add_css_class("error");
+                        u.password.grab_focus();
+                        u.toast("Wrong password");
+                    }
+                    Err(e) => u.toast(&e),
+                }
+            },
+        );
+    }
+
+    fn ask(self: &Rc<Self>, plan: Plan, password: Option<String>) {
         if plan.resuming {
-            self.start(plan);
+            self.start(plan, password);
             return;
         }
         let dialog = adw::AlertDialog::new(
@@ -510,13 +574,13 @@ impl Ui {
         let u = self.clone();
         dialog.connect_response(None, move |_, r| {
             if r == "extract" {
-                u.start(plan.clone());
+                u.start(plan.clone(), password.clone());
             }
         });
         dialog.present(Some(&self.window));
     }
 
-    fn start(self: &Rc<Self>, plan: Plan) {
+    fn start(self: &Rc<Self>, plan: Plan, password: Option<String>) {
         self.cancel.store(false, Ordering::Relaxed);
         self.cancel_btn.set_sensitive(true);
         self.open_btn.set_sensitive(false);
@@ -531,7 +595,8 @@ impl Ui {
         let cancel = self.cancel.clone();
         std::thread::spawn(move || {
             let mut last = Instant::now() - Duration::from_secs(1);
-            let r = shrinkzip_core::extract(&plan, &cancel, |p| {
+            let pw = password.as_ref().map(|p| p.as_bytes());
+            let r = shrinkzip_core::extract(&plan, pw, &cancel, |p| {
                 if last.elapsed() >= Duration::from_millis(100) {
                     last = Instant::now();
                     let _ = tx.send_blocking(Msg::Progress(p.clone()));

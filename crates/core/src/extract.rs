@@ -1,17 +1,20 @@
 //! The run: unpack entries last to first, cutting the zip back after each one.
 
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use zip::read::ZipReadOptions;
 
 use crate::MARGIN;
 use crate::archive::{self, Saved};
-use crate::plan::{Kind, Plan, size, space};
+use crate::plan::{Entry, Kind, Plan, size, space};
 
 const CHUNK: usize = 1 << 20;
 
@@ -37,21 +40,43 @@ pub enum Outcome {
     Cancelled,
 }
 
-/// Runs `plan` (which must have no problems). `progress` is called after each file and every few MB.
-pub fn extract(plan: &Plan, cancel: &AtomicBool, mut progress: impl FnMut(&Progress)) -> Result<Outcome> {
+/// Runs `plan` (which must have no problems). `password` is needed when `plan.encrypted > 0`.
+/// `progress` is called after each file and every few MB.
+pub fn extract(
+    plan: &Plan,
+    password: Option<&[u8]>,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(&Progress),
+) -> Result<Outcome> {
     if let Some(p) = plan.problems.first() {
         bail!("can't start: {p}");
     }
     let opened = archive::open(&plan.zip)?;
     let mut archive = opened.archive;
+    let opts = || ZipReadOptions::new().password(password);
+    let read_err = |e: &Entry| format!("can't read {} from the zip (wrong password?)", e.path.display());
     fs::create_dir_all(&plan.out).with_context(|| format!("can't create {}", plan.out.display()))?;
-    if opened.saved.is_none() {
-        let saved = Saved {
-            out: plan.out.clone(),
-            links: plan.links.clone(),
-        };
-        archive::write_sidecar(&plan.zip, &saved, opened.tail_start)?;
-    }
+    let links = match opened.saved {
+        Some(saved) => saved.links,
+        None => {
+            // Symlink targets live in the zip; read them all before the first cut.
+            let mut links = Vec::new();
+            for e in plan.entries.iter().filter(|e| e.kind == Kind::Link) {
+                let mut target = Vec::new();
+                archive
+                    .by_index_with_options(e.index, opts())
+                    .and_then(|mut f| Ok(f.read_to_end(&mut target)?))
+                    .with_context(|| read_err(e))?;
+                links.push((e.path.clone(), PathBuf::from(OsStr::from_bytes(&target))));
+            }
+            let saved = Saved {
+                out: plan.out.clone(),
+                links,
+            };
+            archive::write_sidecar(&plan.zip, &saved, opened.tail_start)?;
+            saved.links
+        }
+    };
     for e in &plan.entries {
         let dir = match e.kind {
             Kind::Dir => Some(e.path.as_path()),
@@ -101,7 +126,9 @@ pub fn extract(plan: &Plan, cancel: &AtomicBool, mut progress: impl FnMut(&Progr
                 );
             }
             let mut out = File::create(&part).with_context(|| format!("can't create {}", part.display()))?;
-            let mut src = archive.by_index(e.index)?;
+            let mut src = archive
+                .by_index_with_options(e.index, opts())
+                .with_context(|| read_err(e))?;
             let (mut written, mut since) = (0u64, 0usize);
             loop {
                 if cancel.load(Ordering::Relaxed) {
@@ -149,7 +176,7 @@ pub fn extract(plan: &Plan, cancel: &AtomicBool, mut progress: impl FnMut(&Progr
         progress(&p);
     }
 
-    for (path, target) in &plan.links {
+    for (path, target) in &links {
         let at = plan.out.join(path);
         if fs::symlink_metadata(&at).is_err() {
             std::os::unix::fs::symlink(target, &at).with_context(|| format!("can't create link {}", at.display()))?;

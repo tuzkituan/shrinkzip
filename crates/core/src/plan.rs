@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
-use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -30,6 +29,7 @@ pub struct Entry {
     pub size: u64,
     pub mode: Option<u32>,
     pub mtime: Option<zip::DateTime>,
+    pub encrypted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -40,11 +40,14 @@ pub struct Plan {
     pub zip_len: u64,
     /// Every entry, in the order they sit in the zip.
     pub entries: Vec<Entry>,
-    /// Symlinks to create once everything else is out.
+    /// Symlinks to create once everything else is out, when resuming. A fresh run reads them itself,
+    /// as they may need the password.
     pub links: Vec<(PathBuf, PathBuf)>,
     /// A sidecar was found: an earlier run stopped part-way.
     pub resuming: bool,
     pub files: usize,
+    /// Password-protected entries still in the zip: the run needs the password.
+    pub encrypted: usize,
     /// Unpacked size of all files.
     pub total: u64,
     /// Unpacked size of the files still in the zip.
@@ -63,6 +66,22 @@ impl Plan {
     /// Entries still in the zip.
     pub fn is_left(&self, e: &Entry) -> bool {
         e.header_start < self.zip_len
+    }
+}
+
+/// Whether `password` opens the zip's password-protected entries. AES checks it exactly; the older
+/// ZipCrypto lets about 1 wrong password in 256 through, which the CRC check then stops before
+/// anything is cut.
+pub fn check_password(plan: &Plan, password: &[u8]) -> Result<bool> {
+    let Some(e) = plan.entries.iter().rev().find(|e| e.encrypted && plan.is_left(e)) else {
+        return Ok(true);
+    };
+    let mut archive = archive::open(&plan.zip)?.archive;
+    let opts = zip::read::ZipReadOptions::new().password(Some(password));
+    match archive.by_index_with_options(e.index, opts) {
+        Ok(_) => Ok(true),
+        Err(zip::result::ZipError::InvalidPassword) => Ok(false),
+        Err(err) => Err(err.into()),
     }
 }
 
@@ -86,10 +105,10 @@ pub fn inspect(zip: &Path, out: Option<&Path>) -> Result<Plan> {
     };
     let mut problems = Vec::new();
     let mut entries = Vec::new();
-    let mut links = saved.map(|s| s.links).unwrap_or_default();
+    let links = saved.map(|s| s.links).unwrap_or_default();
     let mut names = HashSet::new();
     let mut ends = Vec::new();
-    let (mut encrypted, mut unsafe_names, mut dupes) = (0, Vec::new(), 0);
+    let (mut unsafe_names, mut dupes) = (Vec::new(), 0);
     for i in 0..archive.len() {
         // Metadata only: the local headers of entries already done are gone.
         let f = archive.by_index_data(i)?;
@@ -100,7 +119,6 @@ pub fn inspect(zip: &Path, out: Option<&Path>) -> Result<Plan> {
         if !names.insert(path.clone()) {
             dupes += 1;
         }
-        encrypted += f.encrypted() as usize;
         let kind = if f.is_dir() {
             Kind::Dir
         } else if f.is_symlink() {
@@ -116,27 +134,18 @@ pub fn inspect(zip: &Path, out: Option<&Path>) -> Result<Plan> {
             size: f.size(),
             mode: f.unix_mode(),
             mtime: f.last_modified(),
+            encrypted: f.encrypted(),
         };
         let compressed = f.compressed_size();
         if e.header_start < zip_len {
             let data = archive.by_index_raw(i)?.data_start().unwrap_or(e.header_start);
             ends.push((e.header_start, data + compressed));
         }
-        if kind == Kind::Link && !resuming {
-            let mut target = Vec::new();
-            archive.by_index(i)?.read_to_end(&mut target)?;
-            links.push((e.path.clone(), PathBuf::from(std::ffi::OsStr::from_bytes(&target))));
-        }
         entries.push(e);
     }
     entries.sort_by_key(|e| e.header_start);
     ends.sort();
 
-    if encrypted > 0 {
-        problems.push(format!(
-            "{encrypted} files are password-protected, which isn't supported yet"
-        ));
-    }
     if let Some(n) = unsafe_names.first() {
         problems.push(format!(
             "{} names point outside the folder, e.g. \u{201c}{n}\u{201d}",
@@ -165,6 +174,7 @@ pub fn inspect(zip: &Path, out: Option<&Path>) -> Result<Plan> {
         links,
         resuming,
         files: 0,
+        encrypted: 0,
         total: 0,
         remaining: 0,
         largest: 0,
@@ -176,6 +186,7 @@ pub fn inspect(zip: &Path, out: Option<&Path>) -> Result<Plan> {
         plan.files += 1;
         plan.total += e.size;
         if plan.is_left(e) {
+            plan.encrypted += e.encrypted as usize;
             plan.remaining += e.size;
             plan.largest = plan.largest.max(e.size);
         }
