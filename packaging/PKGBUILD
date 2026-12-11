@@ -1,0 +1,14 @@
+# Packs the prebuilt tree from scripts/package.sh; nothing is compiled here.
+pkgname=shrinkzip
+pkgver=${SHRINKZIP_VERSION:-0.0.0}
+pkgrel=1
+pkgdesc='Extract a huge zip on a nearly full disk, shrinking the zip as files come out'
+arch=('x86_64')
+url='https://github.com/tuzkituan/shrinkzip'
+license=('MIT')
+depends=('gtk4' 'libadwaita' 'glibc' 'gcc-libs')
+options=('!strip' '!debug')
+
+package() {
+  cp -a "$SHRINKZIP_STAGE"/. "$pkgdir"/
+}

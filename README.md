@@ -4,6 +4,8 @@ Extract a zip on a disk that can't hold the zip and its files at the same time. 
 
 GNOME app, Rust + GTK 4 + libadwaita.
 
+![Shrinkzip extracting](docs/screenshots/extracting.png)
+
 ## How it works
 
 Files in a zip sit one after another, with an index at the end. Shrinkzip saves the index to `<zip>.shrinkzip`, then unpacks the files last to first. Once a file is written, checked (CRC) and synced, the zip is cut back to where that file started, which frees its space at once. At the end the zip and the sidecar are deleted.
@@ -16,11 +18,16 @@ Files in a zip sit one after another, with an index at the end. Shrinkzip saves 
 
 ## Install
 
-```sh
-./scripts/install.sh
-```
+Needs GTK 4.12+ and libadwaita 1.6+. Download a package from the [latest release](https://github.com/tuzkituan/shrinkzip/releases/latest):
 
-Then open a zip with it from Files, or run `shrinkzip file.zip`.
+- Arch: `sudo pacman -U shrinkzip-*.pkg.tar.zst`
+- Debian 13, Ubuntu 24.04 and later: `sudo apt install ./shrinkzip_*_amd64.deb`
+- Fedora: `sudo dnf install ./shrinkzip-*.rpm`
+- Anything else: unpack `shrinkzip-*-linux-x86_64.tar.gz` and run `scripts/install.sh` (installs to `~/.local`, no root)
+
+From source (needs Rust): `scripts/install.sh`.
+
+Then right-click a zip in Files and pick **Open With > Shrinkzip**, or run `shrinkzip file.zip`.
 
 ## Develop
 
