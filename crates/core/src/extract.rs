@@ -1,0 +1,164 @@
+//! The run: unpack entries last to first, cutting the zip back after each one.
+
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+
+use crate::archive::{self, Saved};
+use crate::plan::{Kind, Plan};
+
+const CHUNK: usize = 1 << 20;
+
+#[derive(Debug, Clone, Default)]
+pub struct Progress {
+    pub done_files: usize,
+    pub files: usize,
+    pub done_bytes: u64,
+    pub bytes: u64,
+    /// The file being unpacked.
+    pub current: PathBuf,
+    /// The zip's size now.
+    pub zip_len: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Everything is out; the zip and the sidecar are gone.
+    Done,
+    /// Stopped between files; running again resumes.
+    Cancelled,
+}
+
+/// Runs `plan` (which must have no problems). `progress` is called after each file and every few MB.
+pub fn extract(plan: &Plan, cancel: &AtomicBool, mut progress: impl FnMut(&Progress)) -> Result<Outcome> {
+    if let Some(p) = plan.problems.first() {
+        bail!("can't start: {p}");
+    }
+    let opened = archive::open(&plan.zip)?;
+    let mut archive = opened.archive;
+    fs::create_dir_all(&plan.out).with_context(|| format!("can't create {}", plan.out.display()))?;
+    if opened.saved.is_none() {
+        let saved = Saved {
+            out: plan.out.clone(),
+            links: plan.links.clone(),
+        };
+        archive::write_sidecar(&plan.zip, &saved, opened.tail_start)?;
+    }
+    for e in &plan.entries {
+        let dir = match e.kind {
+            Kind::Dir => Some(e.path.as_path()),
+            _ => e.path.parent(),
+        };
+        if let Some(d) = dir {
+            fs::create_dir_all(plan.out.join(d))?;
+        }
+    }
+
+    let zip = OpenOptions::new().write(true).open(&plan.zip)?;
+    let mut p = Progress {
+        files: plan.files,
+        bytes: plan.total,
+        done_bytes: plan.total - plan.remaining,
+        zip_len: plan.zip_len,
+        ..Progress::default()
+    };
+    p.done_files = plan
+        .entries
+        .iter()
+        .filter(|e| e.kind == Kind::File && !plan.is_left(e))
+        .count();
+    let mut buf = vec![0; CHUNK];
+    for e in plan.entries.iter().rev().filter(|e| plan.is_left(e)) {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(Outcome::Cancelled);
+        }
+        if e.kind == Kind::File {
+            p.current = e.path.clone();
+            progress(&p);
+            let target = plan.out.join(&e.path);
+            let mut part = target.clone().into_os_string();
+            part.push(".part");
+            let part = PathBuf::from(part);
+            let mut out = File::create(&part).with_context(|| format!("can't create {}", part.display()))?;
+            let mut src = archive.by_index(e.index)?;
+            let (mut written, mut since) = (0u64, 0usize);
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    drop(out);
+                    let _ = fs::remove_file(&part);
+                    return Ok(Outcome::Cancelled);
+                }
+                // The reader checks the CRC once it reaches the end.
+                let n = src
+                    .read(&mut buf)
+                    .with_context(|| format!("{} is damaged in the zip", e.path.display()))?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n])
+                    .with_context(|| format!("can't write {}", part.display()))?;
+                written += n as u64;
+                p.done_bytes += n as u64;
+                since += n;
+                if since >= 8 * CHUNK {
+                    since = 0;
+                    progress(&p);
+                }
+            }
+            drop(src);
+            if written != e.size {
+                bail!("{} unpacked to {written} bytes instead of {}", e.path.display(), e.size);
+            }
+            if let Some(mode) = e.mode {
+                out.set_permissions(Permissions::from_mode(mode & 0o777))?;
+            }
+            if let Some(t) = e.mtime.and_then(to_system_time) {
+                let _ = out.set_modified(t);
+            }
+            out.sync_all()?;
+            drop(out);
+            fs::rename(&part, &target)?;
+            archive::sync_dir(&target)?;
+            p.done_files += 1;
+        }
+        // The file is safely on disk: give its space back.
+        zip.set_len(e.header_start)?;
+        p.zip_len = e.header_start;
+        progress(&p);
+    }
+
+    for (path, target) in &plan.links {
+        let at = plan.out.join(path);
+        if fs::symlink_metadata(&at).is_err() {
+            std::os::unix::fs::symlink(target, &at).with_context(|| format!("can't create link {}", at.display()))?;
+        }
+    }
+    zip.set_len(0)?;
+    drop(zip);
+    fs::remove_file(&plan.zip)?;
+    fs::remove_file(archive::sidecar_path(&plan.zip))?;
+    archive::sync_dir(&plan.zip)?;
+    p.zip_len = 0;
+    p.current = PathBuf::new();
+    progress(&p);
+    Ok(Outcome::Done)
+}
+
+/// Zip times are local wall-clock times.
+fn to_system_time(t: zip::DateTime) -> Option<SystemTime> {
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = t.year() as i32 - 1900;
+    tm.tm_mon = t.month() as i32 - 1;
+    tm.tm_mday = t.day() as i32;
+    tm.tm_hour = t.hour() as i32;
+    tm.tm_min = t.minute() as i32;
+    tm.tm_sec = t.second() as i32;
+    tm.tm_isdst = -1;
+    let secs = unsafe { libc::mktime(&mut tm) };
+    (secs >= 0).then(|| UNIX_EPOCH + Duration::from_secs(secs as u64))
+}

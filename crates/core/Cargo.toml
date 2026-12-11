@@ -1,0 +1,13 @@
+[package]
+name = "shrinkzip-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+libc = "0.2.191"
+zip = { version = "9.9.0", default-features = false, features = ["deflate", "deflate64", "bzip2", "lzma", "zstd"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

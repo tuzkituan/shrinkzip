@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Shrinkzip
+Comment=Extract a big zip on a nearly full disk
+Exec=shrinkzip %F
+Icon=package-x-generic
+Terminal=false
+Categories=Utility;Archiving;Compression;GTK;
+Keywords=zip;unzip;extract;archive;
+MimeType=application/zip;
+StartupNotify=true
