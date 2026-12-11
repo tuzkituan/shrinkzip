@@ -201,7 +201,7 @@ pub fn inspect(zip: &Path, out: Option<&Path>) -> Result<Plan> {
 }
 
 /// Free bytes and device of `path`, or of its nearest folder that exists.
-fn space(path: &Path) -> Result<(u64, u64)> {
+pub(crate) fn space(path: &Path) -> Result<(u64, u64)> {
     let dir = path.ancestors().find(|p| p.is_dir()).unwrap_or(Path::new("."));
     let dir = if dir.as_os_str().is_empty() {
         Path::new(".")

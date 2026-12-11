@@ -9,8 +9,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 
+use crate::MARGIN;
 use crate::archive::{self, Saved};
-use crate::plan::{Kind, Plan};
+use crate::plan::{Kind, Plan, size, space};
 
 const CHUNK: usize = 1 << 20;
 
@@ -20,8 +21,10 @@ pub struct Progress {
     pub files: usize,
     pub done_bytes: u64,
     pub bytes: u64,
-    /// The file being unpacked.
+    /// The file being unpacked, its size and how much of it is out.
     pub current: PathBuf,
+    pub file_size: u64,
+    pub file_done: u64,
     /// The zip's size now.
     pub zip_len: u64,
 }
@@ -79,11 +82,24 @@ pub fn extract(plan: &Plan, cancel: &AtomicBool, mut progress: impl FnMut(&Progr
         }
         if e.kind == Kind::File {
             p.current = e.path.clone();
+            p.file_size = e.size;
+            p.file_done = 0;
             progress(&p);
             let target = plan.out.join(&e.path);
             let mut part = target.clone().into_os_string();
             part.push(".part");
             let part = PathBuf::from(part);
+            // Other programs may have used space since the run started: stop before the disk fills.
+            let (free, _) = space(&plan.out)?;
+            let reused = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+            if free + reused < e.size + MARGIN {
+                bail!(
+                    "not enough free space for {} (needs {}, {} is free). Free up some space, then resume.",
+                    e.path.display(),
+                    size(e.size + MARGIN),
+                    size(free + reused)
+                );
+            }
             let mut out = File::create(&part).with_context(|| format!("can't create {}", part.display()))?;
             let mut src = archive.by_index(e.index)?;
             let (mut written, mut since) = (0u64, 0usize);
@@ -104,6 +120,7 @@ pub fn extract(plan: &Plan, cancel: &AtomicBool, mut progress: impl FnMut(&Progr
                     .with_context(|| format!("can't write {}", part.display()))?;
                 written += n as u64;
                 p.done_bytes += n as u64;
+                p.file_done = written;
                 since += n;
                 if since >= 8 * CHUNK {
                     since = 0;

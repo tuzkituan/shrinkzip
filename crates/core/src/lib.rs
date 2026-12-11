@@ -8,5 +8,5 @@ pub mod plan;
 pub use extract::{Outcome, Progress, extract};
 pub use plan::{Plan, inspect};
 
-/// Kept free on top of what the extraction needs.
-pub const MARGIN: u64 = 64 << 20;
+/// Kept free on top of what the extraction needs, so a big file never fills the disk to the brim.
+pub const MARGIN: u64 = 2 << 30;

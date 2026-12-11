@@ -558,7 +558,14 @@ impl Ui {
         };
         self.run_bar.set_fraction(frac);
         self.run_percent.set_text(&format!("{:.0}%", (frac * 100.0).floor()));
-        self.run_file.set_text(&p.current.to_string_lossy());
+        let name = p.current.to_string_lossy();
+        // A big file takes a while with no other number moving: show how far into it we are.
+        if p.file_size >= 1 << 30 {
+            self.run_file
+                .set_text(&format!("{name} · {} of {}", size(p.file_done), size(p.file_size)));
+        } else {
+            self.run_file.set_text(&name);
+        }
         self.run_bytes
             .set_text(&format!("{} of {}", size(p.done_bytes), size(p.bytes)));
         self.run_files.set_text(&format!("{} of {}", p.done_files, p.files));
