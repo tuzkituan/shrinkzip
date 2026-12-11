@@ -1,6 +1,6 @@
 //! One window: pick a zip, see whether it fits, extract it while the zip shrinks.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,8 +15,11 @@ use shrinkzip_core::{Outcome, Progress};
 const APP_ID: &str = "io.github.tuzkituan.shrinkzip";
 
 const CSS: &str = "
-.big-number { font-size: 1.1em; font-weight: 700; font-feature-settings: 'tnum'; }
-.run-box { padding: 24px; }
+.run-box { padding: 32px 24px; }
+.run-percent { font-size: 2.6em; font-weight: 800; font-feature-settings: 'tnum'; }
+.run-bar trough, .run-bar progress { min-height: 10px; border-radius: 5px; }
+.stat { padding: 12px 16px; border-radius: 12px; background: alpha(currentColor, 0.06); }
+.stat-value { font-size: 1.15em; font-weight: 700; font-feature-settings: 'tnum'; }
 ";
 
 enum Msg {
@@ -79,10 +82,16 @@ struct Ui {
     start_btn: gtk::Button,
 
     run_title: gtk::Label,
+    run_percent: gtk::Label,
     run_file: gtk::Label,
     run_bar: gtk::ProgressBar,
+    run_bytes: gtk::Label,
     run_files: gtk::Label,
     run_zip: gtk::Label,
+    run_speed: gtk::Label,
+    run_left: gtk::Label,
+    /// When the speed count started, and the bytes done then.
+    speed_from: Cell<Option<(Instant, u64)>>,
     cancel_btn: gtk::Button,
 
     done_page: adw::StatusPage,
@@ -204,21 +213,43 @@ impl Ui {
         page.add(&start_group);
         stack.add_named(&page, Some("plan"));
 
-        // Running.
-        let run_title = gtk::Label::builder().label("Extracting…").build();
-        run_title.add_css_class("title-2");
+        // Running: big percentage, the file, a thick bar, then four number tiles.
+        let run_title = gtk::Label::builder()
+            .label("Extracting")
+            .halign(gtk::Align::Start)
+            .build();
+        run_title.add_css_class("heading");
+        run_title.add_css_class("dim-label");
+        let run_percent = gtk::Label::builder().label("0%").halign(gtk::Align::Start).build();
+        run_percent.add_css_class("run-percent");
         let run_file = gtk::Label::builder()
+            .halign(gtk::Align::Start)
+            .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::Middle)
             .build();
         run_file.add_css_class("dim-label");
-        let run_bar = gtk::ProgressBar::builder().show_text(true).build();
-        let run_files = gtk::Label::builder().halign(gtk::Align::Start).hexpand(true).build();
-        run_files.add_css_class("big-number");
-        let run_zip = gtk::Label::builder().halign(gtk::Align::End).build();
-        run_zip.add_css_class("big-number");
-        let nums = gtk::Box::builder().spacing(12).build();
-        nums.append(&run_files);
-        nums.append(&run_zip);
+        let run_bar = gtk::ProgressBar::new();
+        run_bar.add_css_class("run-bar");
+        let run_bytes = gtk::Label::builder()
+            .halign(gtk::Align::End)
+            .valign(gtk::Align::End)
+            .hexpand(true)
+            .build();
+        run_bytes.add_css_class("numeric");
+        run_bytes.add_css_class("dim-label");
+        let (files_tile, run_files) = tile("Files");
+        let (zip_tile, run_zip) = tile("Zip left");
+        let (speed_tile, run_speed) = tile("Speed");
+        let (left_tile, run_left) = tile("Time left");
+        let tiles = gtk::Grid::builder()
+            .column_spacing(12)
+            .row_spacing(12)
+            .column_homogeneous(true)
+            .build();
+        tiles.attach(&files_tile, 0, 0, 1, 1);
+        tiles.attach(&zip_tile, 1, 0, 1, 1);
+        tiles.attach(&speed_tile, 0, 1, 1, 1);
+        tiles.attach(&left_tile, 1, 1, 1, 1);
         let cancel_btn = gtk::Button::builder().label("Stop").halign(gtk::Align::Center).build();
         cancel_btn.add_css_class("pill");
         let note = gtk::Label::builder()
@@ -227,23 +258,35 @@ impl Ui {
             .build();
         note.add_css_class("dim-label");
         note.add_css_class("caption");
+        let head = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .build();
+        head.append(&run_title);
+        // The percentage, with "76.8 GB of 224.0 GB" at its right.
+        let pct_row = gtk::Box::builder().spacing(12).build();
+        pct_row.append(&run_percent);
+        pct_row.append(&run_bytes);
+        head.append(&pct_row);
+        head.append(&run_file);
         let run_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
-            .spacing(16)
+            .spacing(20)
             .valign(gtk::Align::Center)
             .build();
         run_box.add_css_class("run-box");
-        for w in [
-            run_title.upcast_ref::<gtk::Widget>(),
-            run_file.upcast_ref(),
-            run_bar.upcast_ref(),
-        ] {
-            run_box.append(w);
-        }
-        run_box.append(&nums);
-        run_box.append(&cancel_btn);
-        run_box.append(&note);
-        let clamp = adw::Clamp::builder().maximum_size(480).child(&run_box).build();
+        run_box.append(&head);
+        run_box.append(&run_bar);
+        run_box.append(&tiles);
+        let foot = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(10)
+            .margin_top(8)
+            .build();
+        foot.append(&cancel_btn);
+        foot.append(&note);
+        run_box.append(&foot);
+        let clamp = adw::Clamp::builder().maximum_size(640).child(&run_box).build();
         stack.add_named(&clamp, Some("run"));
 
         // Done.
@@ -282,10 +325,15 @@ impl Ui {
             check_rows: RefCell::default(),
             start_btn,
             run_title,
+            run_percent,
             run_file,
             run_bar,
+            run_bytes,
             run_files,
             run_zip,
+            run_speed,
+            run_left,
+            speed_from: Cell::default(),
             cancel_btn,
             done_page,
             plan: RefCell::default(),
@@ -472,8 +520,11 @@ impl Ui {
         self.cancel.store(false, Ordering::Relaxed);
         self.cancel_btn.set_sensitive(true);
         self.open_btn.set_sensitive(false);
-        self.run_title.set_text("Extracting…");
+        self.run_title.set_text("Extracting");
         self.run_file.set_text("");
+        self.speed_from.set(None);
+        self.run_speed.set_text("…");
+        self.run_left.set_text("…");
         self.stack.set_visible_child_name("run");
 
         let (tx, rx) = async_channel::unbounded();
@@ -506,12 +557,27 @@ impl Ui {
             p.done_bytes as f64 / p.bytes as f64
         };
         self.run_bar.set_fraction(frac);
-        self.run_bar
-            .set_text(Some(&format!("{} of {}", size(p.done_bytes), size(p.bytes))));
+        self.run_percent.set_text(&format!("{:.0}%", (frac * 100.0).floor()));
         self.run_file.set_text(&p.current.to_string_lossy());
-        self.run_files
-            .set_text(&format!("{} of {} files", p.done_files, p.files));
-        self.run_zip.set_text(&format!("Zip: {}", size(p.zip_len)));
+        self.run_bytes
+            .set_text(&format!("{} of {}", size(p.done_bytes), size(p.bytes)));
+        self.run_files.set_text(&format!("{} of {}", p.done_files, p.files));
+        self.run_zip.set_text(&size(p.zip_len));
+        // Average since this run started; shown once there are a few seconds to go on.
+        let (t0, b0) = match self.speed_from.get() {
+            Some(v) => v,
+            None => {
+                self.speed_from.set(Some((Instant::now(), p.done_bytes)));
+                return;
+            }
+        };
+        let secs = t0.elapsed().as_secs_f64();
+        if secs >= 3.0 && p.done_bytes > b0 {
+            let rate = (p.done_bytes - b0) as f64 / secs;
+            let left = (p.bytes - p.done_bytes) as f64 / rate;
+            self.run_speed.set_text(&format!("{}/s", size(rate as u64)));
+            self.run_left.set_text(&duration(left));
+        }
     }
 
     fn finished(self: &Rc<Self>, r: Result<Outcome, String>) {
@@ -545,6 +611,37 @@ impl Ui {
                 }
             }
         }
+    }
+}
+
+/// A number tile: caption on top, value below; returns the tile and the value label.
+fn tile(caption: &str) -> (gtk::Box, gtk::Label) {
+    let b = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(2)
+        .build();
+    b.add_css_class("stat");
+    let c = gtk::Label::builder().label(caption).halign(gtk::Align::Start).build();
+    c.add_css_class("caption");
+    c.add_css_class("dim-label");
+    let v = gtk::Label::builder()
+        .label("…")
+        .halign(gtk::Align::Start)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .build();
+    v.add_css_class("stat-value");
+    b.append(&c);
+    b.append(&v);
+    (b, v)
+}
+
+/// "about 4 min" style time left.
+fn duration(secs: f64) -> String {
+    let s = secs.round() as u64;
+    match s {
+        0..60 => "under a minute".into(),
+        60..3600 => format!("{} min", s.div_ceil(60)),
+        _ => format!("{} h {} min", s / 3600, (s % 3600) / 60),
     }
 }
 
