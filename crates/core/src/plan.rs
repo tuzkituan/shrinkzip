@@ -1,4 +1,4 @@
-//! Opening a zip and checking, before anything is touched, that it can be extracted in place.
+//! Opening a zip and checking, before anything is touched, that it can be extracted.
 
 use std::collections::HashSet;
 use std::ffi::CString;
@@ -48,6 +48,8 @@ pub struct Plan {
     pub links: Vec<(PathBuf, PathBuf)>,
     /// A sidecar was found: an earlier run stopped part-way.
     pub resuming: bool,
+    /// Cut the zip back as the files come out and delete it at the end. Always on when resuming.
+    pub shrink: bool,
     pub files: usize,
     /// Password-protected entries still in the zip: the run needs the password.
     pub encrypted: usize,
@@ -97,8 +99,9 @@ pub fn default_out(zip: &Path) -> PathBuf {
     zip.with_file_name(stem)
 }
 
-/// Reads the zip's index and checks it. `out` is ignored when resuming (the sidecar has it).
-pub fn inspect(zip: &Path, out: Option<&Path>) -> Result<Plan> {
+/// Reads the zip's index and checks it for a run that keeps the zip or, with `shrink`, uses it up.
+/// `out` and `shrink` are ignored when resuming (the sidecar has the folder; the zip is cut already).
+pub fn inspect(zip: &Path, out: Option<&Path>, shrink: bool) -> Result<Plan> {
     let Opened {
         mut archive,
         saved,
@@ -109,6 +112,7 @@ pub fn inspect(zip: &Path, out: Option<&Path>) -> Result<Plan> {
     let zip = name.as_path();
     let zip_len = parts.current_len();
     let resuming = saved.is_some();
+    let shrink = shrink || resuming;
     let out = match &saved {
         Some(s) => s.out.clone(),
         None => out.map(Path::to_path_buf).unwrap_or_else(|| default_out(zip)),
@@ -166,14 +170,15 @@ pub fn inspect(zip: &Path, out: Option<&Path>) -> Result<Plan> {
         problems.push(format!("{dupes} names appear more than once"));
     }
     // Cutting at one entry's header must not cut data an earlier entry still needs.
-    if ends.windows(2).any(|w| w[0].1 > w[1].0) {
+    if shrink && ends.windows(2).any(|w| w[0].1 > w[1].0) {
         problems.push("entries overlap inside the zip, so it can't be cut piece by piece".into());
     }
-    if parts
-        .paths
-        .iter()
-        .filter(|p| p.exists())
-        .any(|p| OpenOptions::new().write(true).open(p).is_err())
+    if shrink
+        && parts
+            .paths
+            .iter()
+            .filter(|p| p.exists())
+            .any(|p| OpenOptions::new().write(true).open(p).is_err())
     {
         problems.push("the zip is read-only, so it can't be shrunk".into());
     }
@@ -189,6 +194,7 @@ pub fn inspect(zip: &Path, out: Option<&Path>) -> Result<Plan> {
         entries,
         links,
         resuming,
+        shrink,
         files: 0,
         encrypted: 0,
         total: 0,
@@ -212,7 +218,15 @@ pub fn inspect(zip: &Path, out: Option<&Path>) -> Result<Plan> {
     let first = parts.paths.iter().find(|p| p.exists()).unwrap_or(&parts.paths[0]);
     plan.same_fs = fs::metadata(first).is_ok_and(|m| m.dev() == dev);
     let room = free + if plan.same_fs { zip_len } else { 0 };
-    if free < plan.largest + MARGIN {
+    if !shrink {
+        if free < plan.remaining + MARGIN {
+            plan.problems.push(format!(
+                "the files need {} free, only {} is",
+                size(plan.remaining + MARGIN),
+                size(free)
+            ));
+        }
+    } else if free < plan.largest + MARGIN {
         plan.problems.push(format!(
             "the biggest file needs {} free, only {} is",
             size(plan.largest + MARGIN),

@@ -1,4 +1,5 @@
-//! The run: unpack entries last to first, cutting the zip back after each one.
+//! The run: unpack entries first to last, or, when shrinking, last to first, cutting the zip back
+//! after each one.
 
 use std::ffi::OsStr;
 use std::fs::{self, File, Permissions};
@@ -34,9 +35,9 @@ pub struct Progress {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// Everything is out; the zip and the sidecar are gone.
+    /// Everything is out; when shrinking, the zip and the sidecar are gone.
     Done,
-    /// Stopped between files; running again resumes.
+    /// Stopped between files; when shrinking, running again resumes.
     Cancelled,
 }
 
@@ -59,6 +60,7 @@ pub fn extract(
         Some(saved) => saved.links,
         None => {
             // Symlink targets live in the zip; read them all before the first cut.
+            // Keeping the zip, they are read here too: links are made last either way.
             let mut links = Vec::new();
             for e in plan.entries.iter().filter(|e| e.kind == Kind::Link) {
                 let mut target = Vec::new();
@@ -69,12 +71,14 @@ pub fn extract(
                     .with_context(|| read_err(e))?;
                 links.push((e.path.clone(), PathBuf::from(OsStr::from_bytes(&target))));
             }
-            let saved = Saved {
-                out: plan.out.clone(),
-                links,
-            };
-            archive::write_sidecar(&opened, &saved)?;
-            saved.links
+            if plan.shrink {
+                let saved = Saved {
+                    out: plan.out.clone(),
+                    links: links.clone(),
+                };
+                archive::write_sidecar(&opened, &saved)?;
+            }
+            links
         }
     };
     let Opened { mut archive, parts, .. } = opened;
@@ -101,7 +105,11 @@ pub fn extract(
         .filter(|e| e.kind == Kind::File && !plan.is_left(e))
         .count();
     let mut buf = vec![0; CHUNK];
-    for e in plan.entries.iter().rev().filter(|e| plan.is_left(e)) {
+    let mut todo: Vec<&Entry> = plan.entries.iter().filter(|e| plan.is_left(e)).collect();
+    if plan.shrink {
+        todo.reverse();
+    }
+    for e in todo {
         if cancel.load(Ordering::Relaxed) {
             return Ok(Outcome::Cancelled);
         }
@@ -171,8 +179,10 @@ pub fn extract(
             p.done_files += 1;
         }
         // The file is safely on disk: give its space back.
-        parts.cut(e.header_start)?;
-        p.zip_len = e.header_start;
+        if plan.shrink {
+            parts.cut(e.header_start)?;
+            p.zip_len = e.header_start;
+        }
         progress(&p);
     }
 
@@ -183,10 +193,12 @@ pub fn extract(
         }
     }
     drop(archive);
-    parts.cut(0)?;
-    fs::remove_file(archive::sidecar_path(&plan.zip))?;
-    archive::sync_dir(&plan.zip)?;
-    p.zip_len = 0;
+    if plan.shrink {
+        parts.cut(0)?;
+        fs::remove_file(archive::sidecar_path(&plan.zip))?;
+        archive::sync_dir(&plan.zip)?;
+        p.zip_len = 0;
+    }
     p.current = PathBuf::new();
     progress(&p);
     Ok(Outcome::Done)

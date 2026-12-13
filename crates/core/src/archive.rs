@@ -320,7 +320,7 @@ mod tests {
         buf.extend_from_slice(&0u64.to_le_bytes());
         put(&mut buf, &opened.tail);
         fs::write(sidecar_path(&zip), buf).unwrap();
-        let plan = crate::inspect(&zip, None).unwrap();
+        let plan = crate::inspect(&zip, None, true).unwrap();
         let last = plan.entries.last().unwrap();
         fs::create_dir_all(&out).unwrap();
         fs::write(out.join("f3"), vec![3u8; 50_000]).unwrap();
@@ -331,7 +331,7 @@ mod tests {
             .set_len(last.header_start)
             .unwrap();
 
-        let plan = crate::inspect(&zip, None).unwrap();
+        let plan = crate::inspect(&zip, None, true).unwrap();
         assert!(plan.resuming);
         assert_eq!(plan.out, out);
         assert_eq!(plan.remaining, 150_000);

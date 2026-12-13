@@ -1,4 +1,4 @@
-//! One window: pick a zip, see whether it fits, extract it while the zip shrinks.
+//! One window: pick a zip, see whether it fits, extract it, keeping the zip or shrinking it.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -74,7 +74,9 @@ struct Ui {
     zip_row: adw::ActionRow,
     out_row: adw::ActionRow,
     out_btn: gtk::Button,
+    shrink: adw::SwitchRow,
     unpacked: gtk::Label,
+    largest_row: adw::ActionRow,
     largest: gtk::Label,
     free: gtk::Label,
     checks: adw::PreferencesGroup,
@@ -82,6 +84,7 @@ struct Ui {
     password: adw::PasswordEntryRow,
     check_rows: RefCell<Vec<adw::ActionRow>>,
     start_btn: gtk::Button,
+    warn: gtk::Label,
 
     run_title: gtk::Label,
     run_percent: gtk::Label,
@@ -89,12 +92,14 @@ struct Ui {
     run_bar: gtk::ProgressBar,
     run_bytes: gtk::Label,
     run_files: gtk::Label,
+    zip_tile: gtk::Box,
     run_zip: gtk::Label,
     run_speed: gtk::Label,
     run_left: gtk::Label,
     /// When the speed count started, and the bytes done then.
     speed_from: Cell<Option<(Instant, u64)>>,
     cancel_btn: gtk::Button,
+    run_note: gtk::Label,
 
     done_page: adw::StatusPage,
 
@@ -150,8 +155,8 @@ impl Ui {
             .icon_name("package-x-generic-symbolic")
             .title("Extract a Big Zip")
             .description(
-                "For a disk too full to hold the zip and its files at once. \
-                 The zip shrinks as the files come out, so you only need room for the biggest file.",
+                "Unzip as usual, or, on a disk too full to hold the zip and its files at once, \
+                 shrink the zip as the files come out so you only need room for the biggest file.",
             )
             .child(&pick_btn)
             .build();
@@ -168,9 +173,14 @@ impl Ui {
             .valign(gtk::Align::Center)
             .build();
         out_row.add_suffix(&out_btn);
+        let shrink = adw::SwitchRow::builder()
+            .title("Shrink the Zip")
+            .subtitle("For a disk too full to hold both. The zip is used up and deleted.")
+            .build();
         let where_group = adw::PreferencesGroup::new();
         where_group.add(&zip_row);
         where_group.add(&out_row);
+        where_group.add(&shrink);
 
         let (unpacked_row, unpacked) = info_row("Unpacked");
         let (largest_row, largest) = info_row("Biggest file");
@@ -195,7 +205,6 @@ impl Ui {
             .halign(gtk::Align::Center)
             .build();
         start_btn.add_css_class("pill");
-        start_btn.add_css_class("destructive-action");
         let warn = gtk::Label::builder()
             .label(
                 "The zip is used up as the files come out. \
@@ -256,18 +265,16 @@ impl Ui {
             .row_spacing(12)
             .column_homogeneous(true)
             .build();
+        // Zip left last: it is hidden when the zip is kept.
         tiles.attach(&files_tile, 0, 0, 1, 1);
-        tiles.attach(&zip_tile, 1, 0, 1, 1);
-        tiles.attach(&speed_tile, 0, 1, 1, 1);
-        tiles.attach(&left_tile, 1, 1, 1, 1);
+        tiles.attach(&speed_tile, 1, 0, 1, 1);
+        tiles.attach(&left_tile, 0, 1, 1, 1);
+        tiles.attach(&zip_tile, 1, 1, 1, 1);
         let cancel_btn = gtk::Button::builder().label("Stop").halign(gtk::Align::Center).build();
         cancel_btn.add_css_class("pill");
-        let note = gtk::Label::builder()
-            .label("Stopping is safe: open the same zip again to resume.")
-            .wrap(true)
-            .build();
-        note.add_css_class("dim-label");
-        note.add_css_class("caption");
+        let run_note = gtk::Label::builder().wrap(true).build();
+        run_note.add_css_class("dim-label");
+        run_note.add_css_class("caption");
         let head = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(2)
@@ -294,7 +301,7 @@ impl Ui {
             .margin_top(8)
             .build();
         foot.append(&cancel_btn);
-        foot.append(&note);
+        foot.append(&run_note);
         run_box.append(&foot);
         let clamp = adw::Clamp::builder().maximum_size(640).child(&run_box).build();
         stack.add_named(&clamp, Some("run"));
@@ -328,7 +335,9 @@ impl Ui {
             zip_row,
             out_row,
             out_btn,
+            shrink,
             unpacked,
+            largest_row,
             largest,
             free,
             checks,
@@ -336,17 +345,20 @@ impl Ui {
             password,
             check_rows: RefCell::default(),
             start_btn,
+            warn,
             run_title,
             run_percent,
             run_file,
             run_bar,
             run_bytes,
             run_files,
+            zip_tile,
             run_zip,
             run_speed,
             run_left,
             speed_from: Cell::default(),
             cancel_btn,
+            run_note,
             done_page,
             plan: RefCell::default(),
             cancel: Arc::default(),
@@ -358,6 +370,13 @@ impl Ui {
         }
         let u = ui.clone();
         ui.out_btn.connect_clicked(move |_| u.pick_out());
+        let u = ui.clone();
+        ui.shrink.connect_active_notify(move |row| {
+            let plan = u.plan.borrow().clone();
+            if let Some(p) = plan.filter(|p| !p.resuming && p.shrink != row.is_active()) {
+                u.load(p.zip, Some(p.out));
+            }
+        });
         let u = ui.clone();
         ui.start_btn.connect_clicked(move |_| u.confirm());
         let u = ui.clone();
@@ -455,9 +474,10 @@ impl Ui {
         }
         self.open_btn.set_sensitive(false);
         self.start_btn.set_sensitive(false);
+        let shrink = self.shrink.is_active();
         let u = self.clone();
         background(
-            move || shrinkzip_core::inspect(&zip, out.as_deref()).map_err(|e| format!("{e:#}")),
+            move || shrinkzip_core::inspect(&zip, out.as_deref(), shrink).map_err(|e| format!("{e:#}")),
             move |r| {
                 u.open_btn.set_sensitive(true);
                 match r {
@@ -477,6 +497,9 @@ impl Ui {
             .set_subtitle(&format!("{}{parts} · {}", path_text(&plan.zip), size(plan.zip_len)));
         self.out_row.set_subtitle(&path_text(&plan.out));
         self.out_btn.set_visible(!plan.resuming);
+        // A run that stopped part-way has cut the zip already: it can only go on shrinking.
+        self.shrink.set_visible(!plan.resuming);
+        self.largest_row.set_visible(plan.shrink);
         self.unpacked
             .set_text(&format!("{} in {} files", size(plan.total), plan.files));
         self.largest.set_text(&size(plan.largest));
@@ -493,7 +516,7 @@ impl Ui {
                 &format!("{} of {} left to extract", size(plan.remaining), size(plan.total)),
             ));
         }
-        if !plan.same_fs {
+        if plan.shrink && !plan.same_fs {
             rows.push(check_row(
                 "dialog-information-symbolic",
                 "The folder is on another disk",
@@ -521,6 +544,14 @@ impl Ui {
 
         self.start_btn
             .set_label(if plan.resuming { "Resume" } else { "Extract" });
+        if plan.shrink {
+            self.start_btn.remove_css_class("suggested-action");
+            self.start_btn.add_css_class("destructive-action");
+        } else {
+            self.start_btn.remove_css_class("destructive-action");
+            self.start_btn.add_css_class("suggested-action");
+        }
+        self.warn.set_visible(plan.shrink);
         self.password_group.set_visible(plan.encrypted > 0);
         self.password.set_text("");
         self.password.remove_css_class("error");
@@ -569,7 +600,7 @@ impl Ui {
     }
 
     fn ask(self: &Rc<Self>, plan: Plan, password: Option<String>) {
-        if plan.resuming {
+        if plan.resuming || !plan.shrink {
             self.start(plan, password);
             return;
         }
@@ -598,6 +629,12 @@ impl Ui {
         self.cancel_btn.set_sensitive(true);
         self.open_btn.set_sensitive(false);
         self.run_title.set_text("Extracting");
+        self.zip_tile.set_visible(plan.shrink);
+        self.run_note.set_text(if plan.shrink {
+            "Stopping is safe: open the same zip again to resume."
+        } else {
+            "Stopping keeps the files extracted so far."
+        });
         self.run_file.set_text("");
         self.speed_from.set(None);
         self.run_speed.set_text("…");
@@ -671,8 +708,9 @@ impl Ui {
         match r {
             Ok(Outcome::Done) => {
                 if let Some(p) = self.plan.borrow().as_ref() {
+                    let gone = if p.shrink { " The zip is gone." } else { "" };
                     self.done_page.set_description(Some(&format!(
-                        "{} files are in {}. The zip is gone.",
+                        "{} files are in {}.{gone}",
                         p.files,
                         path_text(&p.out)
                     )));
@@ -680,7 +718,8 @@ impl Ui {
                 self.stack.set_visible_child_name("done");
             }
             Ok(Outcome::Cancelled) => {
-                self.toast("Stopped. Resume any time.");
+                let shrink = self.plan.borrow().as_ref().is_some_and(|p| p.shrink);
+                self.toast(if shrink { "Stopped. Resume any time." } else { "Stopped" });
                 self.stack.set_visible_child_name("plan");
                 if let Some(z) = zip {
                     self.load(z, None);

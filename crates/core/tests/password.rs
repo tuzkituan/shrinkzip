@@ -34,7 +34,7 @@ fn make(dir: &Path) -> PathBuf {
 fn extracts_with_the_right_password() {
     let tmp = tempfile::tempdir().unwrap();
     let zip = make(tmp.path());
-    let plan = inspect(&zip, None).unwrap();
+    let plan = inspect(&zip, None, true).unwrap();
     assert!(plan.problems.is_empty(), "{:?}", plan.problems);
     assert_eq!(plan.encrypted, 3);
     assert!(!check_password(&plan, b"wrong").unwrap());
@@ -55,7 +55,7 @@ fn a_wrong_password_cuts_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let zip = make(tmp.path());
     let before = fs::read(&zip).unwrap();
-    let plan = inspect(&zip, None).unwrap();
+    let plan = inspect(&zip, None, true).unwrap();
 
     let err = extract(&plan, Some(b"wrong"), &AtomicBool::new(false), |_| {}).unwrap_err();
     assert!(format!("{err:#}").contains("wrong password"), "{err:#}");
@@ -68,7 +68,7 @@ fn a_wrong_password_cuts_nothing() {
 fn resuming_needs_the_password_again() {
     let tmp = tempfile::tempdir().unwrap();
     let zip = make(tmp.path());
-    let plan = inspect(&zip, None).unwrap();
+    let plan = inspect(&zip, None, true).unwrap();
     let cancel = AtomicBool::new(false);
     let r = extract(&plan, Some(b"secret"), &cancel, |p| {
         if p.done_files >= 1 {
@@ -81,11 +81,11 @@ fn resuming_needs_the_password_again() {
     let side = fs::read(archive::sidecar_path(&zip)).unwrap();
     assert!(!side.windows(6).any(|w| w == b"secret"));
 
-    let plan = inspect(&zip, None).unwrap();
+    let plan = inspect(&zip, None, true).unwrap();
     assert!(plan.resuming);
     assert!(plan.encrypted > 0);
     assert!(extract(&plan, None, &AtomicBool::new(false), |_| {}).is_err());
-    let plan = inspect(&zip, None).unwrap();
+    let plan = inspect(&zip, None, true).unwrap();
     assert_eq!(
         extract(&plan, Some(b"secret"), &AtomicBool::new(false), |_| {}).unwrap(),
         Outcome::Done

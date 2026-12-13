@@ -79,7 +79,7 @@ fn joined_parts_are_used_up_one_by_one() {
     let original: u64 = paths.iter().map(|p| fs::metadata(p).unwrap().len()).sum();
 
     // Any part finds the rest.
-    let plan = inspect(&paths[2], None).unwrap();
+    let plan = inspect(&paths[2], None, true).unwrap();
     assert!(plan.problems.is_empty(), "{:?}", plan.problems);
     assert_eq!(plan.zip, tmp.path().join("pack.zip"));
     assert_eq!(plan.parts, paths);
@@ -121,7 +121,7 @@ fn joined_parts_resume() {
     let tmp = tempfile::tempdir().unwrap();
     let files = sample();
     let paths = joined(tmp.path(), &files, 3);
-    let plan = inspect(&paths[0], None).unwrap();
+    let plan = inspect(&paths[0], None, true).unwrap();
     let cancel = AtomicBool::new(false);
     let r = extract(&plan, None, &cancel, |p| {
         if p.done_files >= 4 {
@@ -133,7 +133,7 @@ fn joined_parts_resume() {
     assert!(existing(&paths) < 3);
 
     // Reopened by its name, which is no file on disk.
-    let plan = inspect(&tmp.path().join("pack.zip"), None).unwrap();
+    let plan = inspect(&tmp.path().join("pack.zip"), None, true).unwrap();
     assert!(plan.resuming);
     assert!(plan.problems.is_empty(), "{:?}", plan.problems);
     assert_eq!(
@@ -174,7 +174,7 @@ fn spanned(extra: &[&str]) {
     };
     assert!(paths.len() >= 3, "{paths:?}");
 
-    let plan = inspect(&paths[1], Some(&tmp.path().join("out"))).unwrap();
+    let plan = inspect(&paths[1], Some(&tmp.path().join("out")), true).unwrap();
     assert!(plan.problems.is_empty(), "{:?}", plan.problems);
     assert_eq!(plan.parts.len(), paths.len());
     assert_eq!(plan.files, files.len());
@@ -188,7 +188,7 @@ fn spanned(extra: &[&str]) {
     assert_eq!(r, Outcome::Cancelled);
     assert!(!tmp.path().join("split.zip").exists(), "the last part goes first");
 
-    let plan = inspect(&paths[0], None).unwrap();
+    let plan = inspect(&paths[0], None, true).unwrap();
     assert!(plan.resuming);
     assert_eq!(
         extract(&plan, None, &AtomicBool::new(false), |_| {}).unwrap(),

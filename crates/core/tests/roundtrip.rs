@@ -95,7 +95,7 @@ fn extracts_everything_and_consumes_the_zip() {
     let zip = make_zip(tmp.path(), &entries);
     let original = fs::metadata(&zip).unwrap().len();
 
-    let plan = inspect(&zip, None).unwrap();
+    let plan = inspect(&zip, None, true).unwrap();
     assert!(plan.problems.is_empty(), "{:?}", plan.problems);
     assert!(!plan.resuming);
     assert_eq!(plan.out, tmp.path().join("test"));
@@ -117,13 +117,38 @@ fn extracts_everything_and_consumes_the_zip() {
 }
 
 #[test]
+fn keeps_the_zip_by_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    let entries = sample();
+    let zip = make_zip(tmp.path(), &entries);
+    let before = fs::read(&zip).unwrap();
+    // A read-only zip is fine when nothing is cut.
+    let mut perms = fs::metadata(&zip).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&zip, perms).unwrap();
+
+    let plan = inspect(&zip, None, false).unwrap();
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    assert!(!plan.shrink);
+    let r = extract(&plan, None, &AtomicBool::new(false), |p| {
+        assert_eq!(p.zip_len, before.len() as u64);
+        assert!(!archive::sidecar_path(&zip).exists());
+    })
+    .unwrap();
+    assert_eq!(r, Outcome::Done);
+    assert_eq!(fs::read(&zip).unwrap(), before);
+    assert!(!archive::sidecar_path(&zip).exists());
+    check_tree(&plan.out, &entries);
+}
+
+#[test]
 fn resumes_after_cancel() {
     let tmp = tempfile::tempdir().unwrap();
     let entries = sample();
     let zip = make_zip(tmp.path(), &entries);
     let original = fs::metadata(&zip).unwrap().len();
 
-    let plan = inspect(&zip, Some(&tmp.path().join("out"))).unwrap();
+    let plan = inspect(&zip, Some(&tmp.path().join("out")), true).unwrap();
     let cancel = AtomicBool::new(false);
     let r = extract(&plan, None, &cancel, |p| {
         // Stop part-way: two files out, and inside the third.
@@ -137,9 +162,10 @@ fn resumes_after_cancel() {
     assert!(len < original, "the zip should have shrunk");
     assert!(archive::sidecar_path(&zip).exists());
 
-    // A new run picks the folder up from the sidecar, whatever it is given.
-    let plan = inspect(&zip, Some(&tmp.path().join("elsewhere"))).unwrap();
+    // A new run picks the folder up from the sidecar, whatever it is given, and keeps shrinking.
+    let plan = inspect(&zip, Some(&tmp.path().join("elsewhere")), false).unwrap();
     assert!(plan.resuming);
+    assert!(plan.shrink);
     assert!(plan.problems.is_empty(), "{:?}", plan.problems);
     assert_eq!(plan.out, tmp.path().join("out"));
     assert!(plan.remaining < plan.total);
@@ -159,7 +185,7 @@ fn refuses_names_outside_the_folder() {
     w.write_all(b"x").unwrap();
     w.finish().unwrap();
 
-    let plan = inspect(&path, None).unwrap();
+    let plan = inspect(&path, None, true).unwrap();
     assert!(
         plan.problems.iter().any(|p| p.contains("outside")),
         "{:?}",
@@ -177,7 +203,7 @@ fn refuses_a_full_output_folder() {
     let out = tmp.path().join("test");
     fs::create_dir(&out).unwrap();
     fs::write(out.join("keep.txt"), b"mine").unwrap();
-    let plan = inspect(&zip, None).unwrap();
+    let plan = inspect(&zip, None, true).unwrap();
     assert!(
         plan.problems.iter().any(|p| p.contains("isn't empty")),
         "{:?}",
@@ -198,11 +224,11 @@ fn refuses_a_damaged_entry_without_losing_others() {
     bytes[at] = 1;
     fs::write(&zip, &bytes).unwrap();
 
-    let plan = inspect(&zip, None).unwrap();
+    let plan = inspect(&zip, None, true).unwrap();
     let err = extract(&plan, None, &AtomicBool::new(false), |_| {}).unwrap_err();
     assert!(format!("{err:#}").contains("zeros.bin"), "{err:#}");
     // Nothing past the damaged file was cut, so the rest can still be read.
-    let plan = inspect(&zip, None).unwrap();
+    let plan = inspect(&zip, None, true).unwrap();
     assert!(plan.resuming);
     assert!(!plan.out.join("zeros.bin").exists());
 }
